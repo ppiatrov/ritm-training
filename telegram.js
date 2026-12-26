@@ -6,6 +6,7 @@
    Отметки, сделанные в боте, приходят в том же адресе: #b=<ack>~<день><зарядка><тренировка><причина>_<показатели>~… */
 const QUEUE='ritm-cloud-queue', PART=4000, LIMIT=4096, WAIT=15000, BATCH=100, KEEP=60;
 const METRICS={h:'hrv',g:'hrvStatus',r:'rhr',s:'sleep',b:'battery',t:'stress'};
+const OTHER={bike:1,snow:1,walk:1,other:1}, SAME=5;      // виды активности кроме силовых; разница в минутах, при которой это та же поездка
 const WEB='https://web.telegram.org';
 const inTelegram=()=>/[#&?]tgWebApp/.test(location.hash);
 
@@ -132,7 +133,7 @@ export class Link{
  receive(state){
   for(const token of this.marks){
    const mark=parse(token);if(!mark)continue;
-   apply(state,mark,parse(this.bot.applied[mark.day]??'')??{metrics:{}});
+   apply(state,mark,parse(this.bot.applied[mark.day]??'')??{metrics:{},activities:[]});
    this.bot.applied[mark.day]=token;
   }
   const old=new Date(Date.now()-KEEP*864e5).toISOString().slice(0,10);
@@ -180,11 +181,15 @@ function split(state){
  return rows;
 }
 
-/** «261228ynsleep_s7.5_h65» → день, зарядка y/n/-, тренировка y/n/-, причина пропуска, показатели. */
+/** «261228ynsleep_s7.5_h65_abike.92.352.138» → день, зарядка y/n/-, тренировка y/n/-, причина пропуска, показатели Garmin, активности: минуты, сотни метров, пульс. */
 function parse(token){
  const m=/^(\d\d)(\d\d)(\d\d)([yn-])([yn-])([a-z]*)((?:_[a-z][\w.]*)*)$/.exec(token);if(!m)return null;
- const metrics={};for(const part of m[7].split('_').slice(1))if(METRICS[part[0]])metrics[METRICS[part[0]]]=part.slice(1);
- return {day:`20${m[1]}-${m[2]}-${m[3]}`,exercise:m[4],workout:m[5],reason:m[6],metrics};
+ const metrics={},activities=[];
+ for(const part of m[7].split('_').slice(1)){
+  if(METRICS[part[0]])metrics[METRICS[part[0]]]=part.slice(1);
+  else if(part[0]==='a'){const [type,...n]=part.slice(1).split('.'),[minutes,km,pulse]=n.map(Number);activities.push({type,minutes,km:km/10,pulse})}
+ }
+ return {day:`20${m[1]}-${m[2]}-${m[3]}`,exercise:m[4],workout:m[5],reason:m[6],metrics,activities};
 }
 
 /** То же правило, что в боте: workouts/ritm.py, merge(). */
@@ -192,6 +197,13 @@ function apply(state,mark,was){
  const {day}=mark, record=()=>state.days[day]??={routine:false,metrics:{},note:''};
  if(mark.exercise==='y'&&was.exercise!=='y')record().routine=true;
  for(const [key,value] of Object.entries(mark.metrics)){const m=record().metrics??={};if(!m[key]&&was.metrics[key]!==value)m[key]=value}
+ for(const {type,minutes,km,pulse} of mark.activities){
+  const id=`garmin-${day}-${type}-${minutes}`;
+  if(!(type in OTHER)||was.activities.some(a=>a.type===type&&a.minutes===minutes)||state.sessions.some(s=>s.id===id))continue;
+  if(state.sessions.some(s=>s.date===day&&s.type===type&&s.status==='done'&&Math.abs((Number(s.minutes)||0)-minutes)<=SAME))continue;      // эту поездку уже записали здесь
+  const note=[km?`${String(km).replace('.',',')} км`:'',pulse?`пульс ${pulse}`:''].filter(Boolean).join(', ');
+  state.sessions.push({id,date:day,type,status:'done',minutes,exerciseDone:{},setLogs:{},note:note?`Garmin: ${note}`:'Garmin',source:'personal'});
+ }
  if(mark.workout==='-'||mark.workout===was.workout)return;
  const plan=state.sessions.filter(s=>s.date===day&&(s.type==='A'||s.type==='B')&&s.status!=='moved'), open=plan.find(s=>s.status==='planned');
  if(open)Object.assign(open,mark.workout==='y'?{status:'done',skipReason:''}:{status:'skipped',skipReason:mark.reason});
